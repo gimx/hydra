@@ -309,7 +309,18 @@
 char p_buffer[96];
 #define P(str) (strcpy_P(p_buffer, PSTR(str)), p_buffer)
 
+// STANDALONE mode (bench / own EVSE use, no upstream EVSE on the inlet):
+// Define STANDALONE_MA to a fixed available current in mA (e.g. 16000). The inlet pilot and inlet proximity are then
+// ignored and the outlet pilots are derived from this value as if the inlet delivered it (HALF when both cars charge).
+// Must be >= MINIMUM_INLET_CURRENT or the unit pauses permanently. Leave undefined for the original splitter behaviour.
+// With the DCOM pin (D5) pulled LOW car A gets a 5 % pilot (digital communication) instead of the computed duty.
+#define STANDALONE_MA 16000
+
+#ifdef STANDALONE_MA
+#define VERSION "2.3 (Standalone)"
+#else
 #define VERSION "2.3 (Splitter)"
+#endif
 
 LiquidCrystal_I2C display(LCD_I2C_ADDR, 2, 1, 0, 4, 5, 6, 7, 3, POSITIVE);
 
@@ -727,6 +738,10 @@ static inline void reportIncomingPilot(unsigned long milliamps) {
 }
 
 void pollIncomingPilot() {
+#ifdef STANDALONE_MA
+  incomingPilotMilliamps = STANDALONE_MA;
+  return;
+#endif
   unsigned long transitions = -1; // ignore the first "transition"
   int last_state = 99; // neither high nor low
   unsigned long high_count = 0, low_count = 0;
@@ -976,6 +991,9 @@ void setup() {
 #endif
 
   log(LOG_DEBUG, P("Starting v%s"), VERSION);
+#ifdef STANDALONE_MA
+  log(LOG_INFO, P("Standalone: %lu mA available"), (unsigned long)STANDALONE_MA);
+#endif
   
   pinMode(INCOMING_PILOT_PIN, INPUT_PULLUP);
   pinMode(INCOMING_PROXIMITY_PIN, INPUT_PULLUP);
@@ -1148,7 +1166,11 @@ void loop() {
   }
 
   // Check proximity
+#ifdef STANDALONE_MA
+  unsigned int proximity = HIGH; // no inlet cable
+#else
   unsigned int proximity = digitalRead(INCOMING_PROXIMITY_PIN);
+#endif
   if (proximity != lastProximity) {
     if (proximity != HIGH) {
 
