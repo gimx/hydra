@@ -316,6 +316,18 @@ char p_buffer[96];
 // With the DCOM pin (D5) pulled LOW car A gets a 5 % pilot (digital communication) instead of the computed duty.
 #define STANDALONE_MA 16000
 
+// HLC_SERIAL: host (pyPLC "arducp" hook) interface on the USB serial line, protocol compatible with arduCP, car A only:
+//   host -> Hydra   "pw50"    arm HLC: car A gets a 5 % pilot (like D5 low). Must be repeated at least every HLC_CMD_TIMEOUT_MS.
+//                   "pw1000"  release HLC: normal pilot duty again
+//                   "?"       report now
+//   Hydra -> host   "CP hi=+9.02V lo=-11.95V st=B pwm=50" every HLC_REPORT_MS (car A; st = A..E; pwm in permille)
+//                   "OK pw=<n>", "ERR ...", "WDT ..." (command timeout, HLC released)
+// Hydra keeps all safety logic (states, diode check, relay, overdraw); the host only asks for the 5 % pilot.
+// Log lines (INFO:/DEBUG:/TRACE:) share the line; the host ignores them.
+#define HLC_SERIAL
+#define HLC_CMD_TIMEOUT_MS 5000
+#define HLC_REPORT_MS 500
+
 #ifdef STANDALONE_MA
 #define VERSION "2.3 (Standalone)"
 #else
@@ -590,6 +602,15 @@ static inline boolean isCarCharging(unsigned int car) {
 // HIGH sets a constant +12v, which is the spec for state A, but we also use it for
 // state E. HALF means that the other car is charging, so we only can have half power.
 
+// HLC request for car A: D5 pulled low (hardware) or "pw50" from the host (HLC_SERIAL).
+boolean hlc_host = false;
+unsigned long hlc_host_time = 0;
+unsigned int cp_hi_a = 0, cp_lo_a = 0, cp_state_a = DUNNO, pilot_permille_a = 1000;
+
+static inline boolean hlcRequested() {
+  return hlc_host || digitalRead(DCOM_PIN) == LOW;
+}
+
 void setPilot(unsigned int car, unsigned int which) {
   log(LOG_DEBUG, P("Setting %s pilot to %s"), car_str(car), logic_str(which));
   // set the outgoing pilot for the given car to either HALF state, FULL state, or HIGH.
@@ -605,6 +626,7 @@ void setPilot(unsigned int car, unsigned int which) {
       break;
     default: return;
   }
+  if (car == CAR_A) pilot_permille_a = (which == HIGH) ? 1000 : 0;
   if (which == LOW || which == HIGH) {
     // This is what the pwm library does anyway.
     log(LOG_TRACE, P("Pin %d to digital %d"), pin, which);
@@ -616,9 +638,10 @@ void setPilot(unsigned int car, unsigned int which) {
     if (ma > MAXIMUM_OUTLET_CURRENT) ma = MAXIMUM_OUTLET_CURRENT;
     unsigned int val = MAtoPwm(ma);
     // overwrite duty cycle, if the DCOM pin is pulled LOW 
-    if (car==CAR_A && digitalRead(DCOM_PIN)==LOW){
+    if (car==CAR_A && hlcRequested()){
       val = 13; //representing 5% duty cycle  
     }
+    if (car == CAR_A) pilot_permille_a = (unsigned int)((unsigned long)val * 1000UL / 255UL);
     log(LOG_TRACE, P("Pin %d to PWM %d"), pin, val);
     pwmWrite(pin, val);
   }
@@ -641,6 +664,7 @@ int checkState(unsigned int car) {
   }
 
   log(LOG_TRACE, P("%s high %u low %u count %lu"), car_str(car), high, low, count);
+  if (car == CAR_A) { cp_hi_a = high; cp_lo_a = low; }
   
   // If the pilot low was below zero, then that means we must have
   // been oscillating. If we were, then perform the diode check.
@@ -1096,10 +1120,96 @@ void setup() {
   display.clear();
 }
 
+#ifdef HLC_SERIAL
+// ADC counts -> CP volts (200k + 56k to +5 V + 100k divider, see hydra.md): mV = counts * 32.12 - 17857
+static void printCpVolts(unsigned int counts) {
+  long mv = (long)counts * 3212L / 100L - 17857L;
+  long c = (mv + (mv >= 0 ? 5 : -5)) / 10; // hundredths of a volt
+  Serial.print(c < 0 ? '-' : '+');
+  if (c < 0) c = -c;
+  Serial.print(c / 100);
+  Serial.print('.');
+  if (c % 100 < 10) Serial.print('0');
+  Serial.print(c % 100);
+  Serial.print('V');
+}
+
+static void hlcReport() {
+  Serial.print(P("CP hi="));
+  printCpVolts(cp_hi_a);
+  Serial.print(P(" lo="));
+  printCpVolts(cp_lo_a);
+  Serial.print(P(" st="));
+  Serial.print((cp_state_a >= STATE_A && cp_state_a <= STATE_E) ? "ABCDE"[cp_state_a - 1] : '?');
+  Serial.print(P(" pwm="));
+  Serial.println(pilot_permille_a);
+}
+
+static void hlcSet(boolean on) {
+  if (on == hlc_host) return;
+  hlc_host = on;
+  log(LOG_INFO, P("HLC %s"), on ? "armed" : "released");
+  // a running PWM must change now; HIGH/LOW pilots pick it up the next time they are set
+  if (pilotState(CAR_A) == HALF || pilotState(CAR_A) == FULL) setPilot(CAR_A, pilotState(CAR_A));
+}
+
+static void hlcCommand(char *cmd) {
+  if (cmd[0] == '?') {
+    hlcReport();
+  } else if (cmd[0] == 'p' && cmd[1] == 'w') {
+    long n = atol(cmd + 2);
+    if (n == 50) {
+      hlc_host_time = millis();
+      hlcSet(true);
+      Serial.println(P("OK pw=50"));
+    } else if (n == 1000) {
+      hlcSet(false);
+      Serial.println(P("OK pw=1000"));
+    } else {
+      Serial.println(P("ERR pw: only 50 (HLC) and 1000 (release) supported"));
+    }
+  } else if (cmd[0] == 'd' && cmd[1] == 'o') {
+    Serial.println(P("OK do"));
+  } else if (cmd[0]) {
+    Serial.println(P("ERR unknown command"));
+  }
+}
+
+static void hlcService() {
+  static char buf[12];
+  static unsigned char len = 0;
+  static unsigned long last_report = 0;
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == '\n' || c == '\r') {
+      buf[len] = 0;
+      hlcCommand(buf);
+      len = 0;
+    } else if (len < sizeof(buf) - 1) {
+      buf[len++] = c;
+    } else {
+      len = 0; // overlong line: drop it
+    }
+  }
+  if (hlc_host && millis() - hlc_host_time > HLC_CMD_TIMEOUT_MS) {
+    Serial.println(P("WDT no pw command, HLC released"));
+    hlcSet(false);
+  }
+  if (millis() - last_report >= HLC_REPORT_MS) {
+    last_report = millis();
+    hlcReport();
+  }
+}
+#endif
+
 void loop() {
 
   // Pet the dog
   wdt_reset();
+
+#ifdef HLC_SERIAL
+  hlcService();
+#endif
   
 #ifdef GROUND_TEST
   if ((relay_state_a == HIGH || relay_state_b == HIGH) && relay_change_time == 0) {
@@ -1262,6 +1372,7 @@ void loop() {
 
   // Check the pilot sense on each car.
   unsigned int car_a_state = checkState(CAR_A);
+  cp_state_a = car_a_state;
 
   if (paused || last_car_a_state == STATE_E) {
     switch(car_a_state) {
